@@ -8,6 +8,68 @@ const store = {
   set: (k, v) => localStorage.setItem(k, JSON.stringify(v)),
 };
 
+// ---------- لاگینگ (ارسال رویدادها به سرور: POST /api/log) ----------
+// هرگز رمز عبور، متن گفتگو یا محتوای فایل ارسال نمی‌شود؛ ایمیل‌ها ماسک می‌شوند.
+const maskEmail = (e) => String(e || "").replace(/^(.).*@/, "$1***@");
+
+const clog = (() => {
+  const recent = new Map();
+  let sentThisMinute = 0;
+  setInterval(() => (sentThisMinute = 0), 60000);
+
+  function send(level, event, data) {
+    if (location.protocol === "file:") return;
+    try {
+      const key = level + event + JSON.stringify(data || "");
+      const now = Date.now();
+      if (recent.get(key) > now - 10000) return;   // تکراری در ۱۰ ثانیه
+      recent.set(key, now);
+      if (recent.size > 100) recent.clear();
+      if (++sentThisMinute > 30) return;           // حداکثر ۳۰ رویداد در دقیقه
+
+      const body = JSON.stringify({
+        level,
+        event,
+        data,
+        page: location.pathname + location.hash,
+        ua: navigator.userAgent.slice(0, 120)
+      });
+
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon("/api/log", new Blob([body], { type: "application/json" }));
+      } else {
+        fetch("/api/log", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body,
+          keepalive: true
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  return {
+    info: (e, d) => send("info", e, d),
+    warn: (e, d) => send("warn", e, d),
+    error: (e, d) => send("error", e, d)
+  };
+})();
+
+addEventListener("error", (e) =>
+  clog.error("js_error", {
+    msg: String(e.message || "").slice(0, 200),
+    src: String(e.filename || "").split("/").pop(),
+    line: e.lineno,
+    col: e.colno
+  })
+);
+
+addEventListener("unhandledrejection", (e) =>
+  clog.error("promise_rejection", {
+    msg: String(e.reason?.message || e.reason || "").slice(0, 200)
+  })
+);
+
 // ---------- لودر ----------
 function mkLoader(size = 44) {
   const el = $("loaderTpl").content.firstElementChild.cloneNode(true);
@@ -57,7 +119,7 @@ const flow = (() => {
     booms = booms.filter((b) => b.life > 0);
 
     ctx.lineWidth = 1.2;
-    ctx.strokeStyle = lt ? "rgba(11,95,168,.3)" : "rgba(56,163,240,.28)";
+    ctx.strokeStyle = lt ? "rgba(138,109,59,.3)" : "rgba(211,182,124,.28)";
     ctx.setLineDash([1, 4]);
 
     paths.forEach((p) => {
@@ -93,7 +155,7 @@ const flow = (() => {
         }
       });
 
-      ctx.fillStyle = lt ? "rgba(11,95,168,.8)" : "rgba(143,208,255,.75)";
+      ctx.fillStyle = lt ? "rgba(138,109,59,.8)" : "rgba(236,217,171,.75)";
       ctx.fillRect(pos.x - 1.5, pos.y - 1.5, 3, 3);
     });
   }
@@ -196,11 +258,11 @@ function renderNav() {
   const u = session();
 
   $("navActions").innerHTML = u
-    ? `<button class="btn ghost" data-chat="chat">گفتگو</button>
+    ? `<button class="hg-btn hg-secondary hg-sm" data-chat="chat" type="button"><span aria-hidden="true" class="hg-glow"></span><span class="hg-label">گفتگو</span></button>
        <button type="button" id="userBtn" class="user-btn" aria-haspopup="dialog" aria-expanded="false" aria-label="منوی کاربر">
          <span class="user-name"></span><span class="av"></span></button>`
     : `<button class="link" data-auth="login">ورود</button>
-       <button class="btn gold" data-auth="register">ثبت‌نام</button>`;
+       <button class="hg-btn hg-primary hg-sm" data-auth="register" type="button"><span aria-hidden="true" class="hg-glow"></span><span class="hg-label">ثبت‌نام</span></button>`;
 
   if (u) {
     $("userBtn").querySelector(".user-name").textContent = u.name;
@@ -252,7 +314,10 @@ $("authForm").addEventListener("submit", async (e) => {
   const email = $("email").value.trim().toLowerCase();
   const pass = $("password").value;
 
-  const err = (m) => ($("authError").textContent = m);
+  const err = (m) => {
+    clog.warn("auth_failed", { mode: authMode, reason: m });
+    return ($("authError").textContent = m);
+  };
 
   if (!/^\S+@\S+\.\S+$/.test(email))
     return err("ایمیل واردشده معتبر نیست.");
@@ -275,6 +340,7 @@ $("authForm").addEventListener("submit", async (e) => {
     store.set("emam_users", users);
     store.set("emam_session", { name, email });
 
+    clog.info("register", { user: maskEmail(email) });
     toast("حساب شما ساخته شد. خوش آمدید.");
   } else {
     if (!users[email] || users[email].pass !== h)
@@ -285,6 +351,7 @@ $("authForm").addEventListener("submit", async (e) => {
       email
     });
 
+    clog.info("login", { user: maskEmail(email) });
     toast("با موفقیت وارد شدید.");
   }
 
@@ -295,6 +362,7 @@ $("authForm").addEventListener("submit", async (e) => {
 document.addEventListener("click", (e) => {
   if (e.target.closest("#logout")) {
     toggleProfile(false);
+    clog.info("logout", { user: maskEmail(session()?.email) });
     localStorage.removeItem("emam_session");
     chat = null;
     renderNav();
@@ -677,6 +745,7 @@ function buildContent(text, files, voiceLang) {
 }
 async function request() {
   setBusy(true);
+  const t0 = performance.now();
 
   if ("speechSynthesis" in window) {
     speechSynthesis.cancel();
@@ -737,6 +806,12 @@ async function request() {
 
     const rg = data.rag;
 
+    clog.info("chat_ok", {
+      model,
+      ms: Math.round(performance.now() - t0),
+      rag: !!(rg && rg.used)
+    });
+
     chat.messages.push({
       role: "assistant",
       content: answer,
@@ -754,6 +829,11 @@ async function request() {
       speak(answer);
     }
   } catch (e) {
+    clog.error("chat_failed", {
+      model,
+      ms: Math.round(performance.now() - t0),
+      error: String(e.message || e).slice(0, 200)
+    });
     typing.remove();
 
     bubble(
@@ -1250,8 +1330,17 @@ async function ragUpload(files) {
     try {
       const url = await readAs(f, "url");
       await ragCall("/api/rag/upload", { name: f.name, data: url.split(",")[1] });
+      clog.info("rag_upload_ok", {
+        ext: (f.name.split(".").pop() || "").toLowerCase(),
+        kb: Math.round(f.size / 1024)
+      });
       added++;
     } catch (e) {
+      clog.error("rag_upload_failed", {
+        ext: (f.name.split(".").pop() || "").toLowerCase(),
+        kb: Math.round(f.size / 1024),
+        error: String(e.message || e).slice(0, 150)
+      });
       ragNotice(`«${f.name}»: ${e.message}`, true);
     }
   }
@@ -1320,6 +1409,7 @@ async function openCam() {
         video: true
       });
   } catch {
+    clog.warn("camera_denied");
     return toast("دسترسی به دوربین ممکن نیست.");
   }
 
@@ -1388,8 +1478,10 @@ $("micBtn").onclick = () => {
     );
   };
 
-  rec.onerror = () =>
+  rec.onerror = (ev) => {
+    clog.warn("mic_error", { error: ev && ev.error });
     toast("خطا در تشخیص گفتار.");
+  };
 
   rec.onend = () => {
     rec = null;
@@ -2228,3 +2320,221 @@ topBtn.onclick = () =>
       );
     });
 })();
+
+
+// ---------- بخش معرفی با پیش‌نمایش گفتگو (dh-) ----------
+// اگر در data-video دکمه‌ی پیش‌نمایش آدرس یک ویدیوی داخلی (mp4/webm) باشد، در پنجره پخش می‌شود؛ وگرنه کلیک چت را باز می‌کند.
+(() => {
+  const preview = document.getElementById("dhPreview");
+  const modal = document.getElementById("dhModal");
+  const player = document.getElementById("dhPlayer");
+  const closeBtn = document.getElementById("dhClose");
+  if (!preview || !modal || !player || !closeBtn) return;
+
+  // فقط فایل ویدیوی هم‌مبدأ (مثل video/demo.mp4)؛ آدرس بیرونی یا غیرویدیویی نادیده گرفته می‌شود
+  const safeVideo = (src) =>
+    /^(?!\/\/)[\w\-./]+\.(mp4|webm)$/i.test(src || "") && !src.includes("..");
+
+  let priorOverflow = "";
+
+  function onKey(e) {
+    if (e.key === "Escape") return closeModal();
+    if (e.key !== "Tab") return;
+    const controls = [...modal.querySelectorAll("button, video")];
+    const i = controls.indexOf(document.activeElement);
+    if (e.shiftKey && i <= 0) {
+      e.preventDefault();
+      controls.at(-1)?.focus();
+    } else if (!e.shiftKey && i === controls.length - 1) {
+      e.preventDefault();
+      controls[0]?.focus();
+    }
+  }
+
+  function openModal(src) {
+    const v = document.createElement("video");
+    v.src = src;
+    v.controls = true;
+    v.autoplay = true;
+    v.playsInline = true;
+    player.replaceChildren(v);
+    priorOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    modal.classList.remove("hidden");
+    closeBtn.focus();
+    document.addEventListener("keydown", onKey);
+  }
+
+  function closeModal() {
+    if (modal.classList.contains("hidden")) return;
+    modal.classList.add("hidden");
+    player.replaceChildren();
+    document.body.style.overflow = priorOverflow;
+    document.removeEventListener("keydown", onKey);
+    preview.focus({ preventScroll: true });
+  }
+
+  preview.addEventListener("click", () => {
+    const src = preview.dataset.video;
+    if (src && safeVideo(src)) openModal(src);
+    else openChat("chat");
+  });
+
+  closeBtn.addEventListener("click", closeModal);
+  modal.addEventListener("click", (e) => {
+    if (e.target === modal) closeModal();
+  });
+  document.getElementById("dhModalCta")?.addEventListener("click", closeModal);
+})();
+
+
+// ---------- ستاره‌های متحرک پس‌زمینه‌ی بخش معرفی ----------
+// سه لایه‌ی بوم با حرکت موازی (parallax) هنگام حرکت موس؛ رنگ ستاره‌ها از تم روز/شب پیروی می‌کند.
+(() => {
+  const host = document.getElementById("psHero");
+  const wrap = document.getElementById("psStars");
+  if (!host || !wrap) return;
+
+  const layers = [...wrap.children];
+  const COUNTS = [120, 90, 60];
+  const BASE_R = [0.6, 0.8, 1];
+  const EXTRA_R = [0.8, 1, 1.2];
+  const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const desktop = () => innerWidth >= 992;
+
+  const stars = layers.map((_, i) =>
+    Array.from({ length: COUNTS[i] }, () => ({
+      u: Math.random(),
+      v: Math.random(),
+      r: BASE_R[i] + Math.random() * EXTRA_R[i],
+      accent: Math.random() >= 0.8
+    }))
+  );
+  const glows = layers.map((_, i) =>
+    Array.from({ length: Math.max(4, Math.floor(COUNTS[i] * 0.05)) }, () => ({
+      u: Math.random(),
+      v: Math.random(),
+      r: (0.6 + Math.random() * 1.8) * 2.2
+    }))
+  );
+  const pos = layers.map(() => ({ x: 0, y: 0, fromX: 0, fromY: 0, tx: 0, ty: 0, t: 0 }));
+
+  function palette() {
+    return document.documentElement.dataset.theme === "light"
+      ? { star: "rgba(110,92,58,.5)", accent: "#b8975a", glow: "rgba(184,151,90,.35)", core: "rgba(184,151,90,.45)" }
+      : { star: "rgba(250,245,235,.45)", accent: "#ecd9ab", glow: "rgba(236,217,171,.35)", core: "rgba(255,255,255,.6)" };
+  }
+
+  function draw() {
+    const w = host.clientWidth;
+    const h = host.clientHeight;
+    if (!w || !h) return;
+    const c = palette();
+
+    layers.forEach((canvas, i) => {
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+
+      ctx.shadowBlur = 8;
+      ctx.shadowColor = c.glow;
+      for (const s of stars[i]) {
+        ctx.beginPath();
+        ctx.arc(s.u * w, s.v * h, s.r, 0, Math.PI * 2);
+        ctx.fillStyle = s.accent ? c.accent : c.star;
+        ctx.fill();
+      }
+
+      ctx.shadowBlur = 0;
+      for (const g of glows[i]) {
+        const x = g.u * w;
+        const y = g.v * h;
+        const grad = ctx.createRadialGradient(x, y, 0, x, y, g.r);
+        grad.addColorStop(0, c.core);
+        grad.addColorStop(0.5, c.glow);
+        grad.addColorStop(1, "transparent");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(x, y, g.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    });
+  }
+
+  let frame = 0;
+  let interacted = false;
+  let visible = true;
+  const started = performance.now();
+
+  function move(e) {
+    if (!desktop() || reduce) return;
+    interacted = true;
+    const r = host.getBoundingClientRect();
+    pos.forEach((p, i) => {
+      p.fromX = p.x;
+      p.fromY = p.y;
+      p.tx = ((e.clientX - r.left) / r.width - 0.5) * (i + 1) * 6;
+      p.ty = ((e.clientY - r.top) / r.height - 0.5) * (i + 1) * 6;
+      p.t = performance.now();
+    });
+  }
+
+  function tick(now) {
+    frame = 0;
+    if (!visible || document.hidden) return;
+
+    pos.forEach((p, i) => {
+      if (!desktop()) {
+        p.x = p.y = 0;
+      } else if (!interacted) {
+        const phase = ((now - started) / 20000) % 2;
+        const f = phase <= 1 ? phase : 2 - phase;
+        p.x = (i + 1) * 2 * f;
+        p.y = (i + 1) * f;
+      } else {
+        const q = Math.min(1, (now - p.t) / 600);
+        const ease = 1 - (1 - q) ** 2;
+        p.x = p.fromX + (p.tx - p.fromX) * ease;
+        p.y = p.fromY + (p.ty - p.fromY) * ease;
+      }
+      layers[i].style.transform = `translate(${p.x}px,${p.y}px)`;
+    });
+
+    frame = requestAnimationFrame(tick);
+  }
+
+  function kick() {
+    if (!reduce && visible && !document.hidden && !frame) frame = requestAnimationFrame(tick);
+  }
+
+  draw();
+  kick();
+
+  host.addEventListener("pointermove", move);
+  document.addEventListener("visibilitychange", kick);
+
+  // اگر صفحه‌ی اصلی پنهان است (مثلاً داخل چت) یا بخش از دید خارج شد، انیمیشن متوقف می‌شود
+  new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    kick();
+  }).observe(host);
+
+  new ResizeObserver(draw).observe(host);
+
+  // با تغییر تم، رنگ ستاره‌ها دوباره رسم می‌شود
+  new MutationObserver(draw).observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ["data-theme"]
+  });
+})();
+
+
+// ---------- دکمه‌های درخشان: نور زیر نشانگر موس حرکت می‌کند (hg-) ----------
+document.addEventListener("pointermove", (e) => {
+  const btn = e.target instanceof Element ? e.target.closest(".hg-btn") : null;
+  const glow = btn?.querySelector(":scope > .hg-glow");
+  if (!btn || !glow) return;
+  const r = btn.getBoundingClientRect();
+  glow.style.left = e.clientX - r.left + "px";
+  glow.style.top = e.clientY - r.top + "px";
+});
